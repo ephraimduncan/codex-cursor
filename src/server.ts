@@ -35,13 +35,13 @@ export type ServerConfig = {
 // Cursor surfaces these in the model picker; you can also type any other slug
 // the backend accepts at request time.
 const PUBLISHED_MODELS = [
-  "gpt-5.5",
-  "gpt-5.4",
-  "gpt-5.4-mini",
-  "gpt-5.3-codex",
-  "gpt-5.3-codex-spark",
-  "gpt-5.2",
-  "codex-auto-review",
+  { id: "gpt-5.5", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "gpt-5.4", contextLength: 1_000_000, compactThreshold: 800_000 },
+  { id: "gpt-5.4-mini", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "gpt-5.3-codex", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "gpt-5.3-codex-spark", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "gpt-5.2", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "codex-auto-review", contextLength: 272_000, compactThreshold: 200_000 },
 ];
 
 export function startServer(config: ServerConfig): ReturnType<typeof Bun.serve> {
@@ -137,11 +137,17 @@ function handleListModels(): Response {
   const created = Math.floor(Date.now() / 1000);
   return Response.json({
     object: "list",
-    data: PUBLISHED_MODELS.map((id) => ({
-      id,
+    data: PUBLISHED_MODELS.map((model) => ({
+      id: model.id,
       object: "model",
       created,
       owned_by: "codex-cursor",
+      // Non-standard but widely used by model aggregators. Cursor may still
+      // use its own model metadata, but exposing this helps clients that read
+      // OpenRouter-style model descriptors.
+      context_length: model.contextLength,
+      max_context_window: model.contextLength,
+      codex_compact_threshold: model.compactThreshold,
     })),
   });
 }
@@ -278,7 +284,13 @@ const RESPONSES_ALLOWED_FIELDS = new Set([
   "prompt_cache_key",
   "text",
   "client_metadata",
+  "context_management",
 ]);
+
+const DEFAULT_CONTEXT_COMPACT_THRESHOLD = 200_000;
+const MODEL_COMPACT_THRESHOLDS = new Map(
+  PUBLISHED_MODELS.map((model) => [model.id, model.compactThreshold] as const),
+);
 
 // Forwards a Responses-shaped request to the Codex backend, then translates
 // the upstream Responses SSE events into Chat Completions chunks for Cursor.
@@ -369,6 +381,11 @@ async function handleResponsesPassthrough(
           if (abort.signal.aborted) break;
           const formatted = formatChatCompletionEvent(event, chatStreamState);
           if (formatted) controller.enqueue(encoder.encode(formatted));
+        }
+        if (capturedUsage) {
+          controller.enqueue(
+            encoder.encode(formatChatCompletionUsageChunk(chatStreamState, capturedUsage)),
+          );
         }
         controller.enqueue(encoder.encode("data: [DONE]\n\n"));
         logger.complete({
@@ -489,6 +506,14 @@ function sanitizeResponsesRequest(
   const reasoning = { ...(out["reasoning"] as Record<string, unknown> | undefined) };
   if (typeof reasoning["effort"] !== "string") reasoning["effort"] = effort;
   out["reasoning"] = reasoning;
+  // Enable server-side Responses compaction for Codex-backed models. Cursor's
+  // custom-endpoint context meter can be approximate, so the proxy asks the
+  // backend to compact before model-specific limits instead of waiting for a
+  // hard context_length_exceeded failure.
+  const compactThreshold = defaultCompactThreshold(out);
+  if (compactThreshold !== null) {
+    out["context_management"] = [{ type: "compaction", compact_threshold: compactThreshold }];
+  }
   // Match the codex CLI / cliproxyapi: with `store: false` the backend only
   // emits `encrypted_content` on reasoning items when the request opts in via
   // `include`. Cursor preserves reasoning traces across turns (see
@@ -503,6 +528,13 @@ function sanitizeResponsesRequest(
   // per turn unless the client explicitly opts out.
   if (typeof out["parallel_tool_calls"] !== "boolean") out["parallel_tool_calls"] = true;
   return out;
+}
+
+function defaultCompactThreshold(out: Record<string, unknown>): number | null {
+  if (Array.isArray(out["context_management"])) return null;
+  const model = typeof out["model"] === "string" ? out["model"] : "";
+  if (!model) return null;
+  return MODEL_COMPACT_THRESHOLDS.get(model) ?? DEFAULT_CONTEXT_COMPACT_THRESHOLD;
 }
 
 // Splits Responses-API `input` items into a leading system prompt
@@ -725,6 +757,24 @@ function formatChatCompletionChunk(
         finish_reason: finishReason,
       },
     ],
+  })}\n\n`;
+}
+
+function formatChatCompletionUsageChunk(state: ChatCompletionStreamState, usage: Usage): string {
+  return `data: ${JSON.stringify({
+    id: state.id,
+    object: "chat.completion.chunk",
+    created: state.created,
+    model: state.model,
+    choices: [],
+    usage: {
+      prompt_tokens: usage.inputTokens,
+      completion_tokens: usage.outputTokens,
+      total_tokens: usage.totalTokens,
+      completion_tokens_details: {
+        reasoning_tokens: usage.reasoningTokens,
+      },
+    },
   })}\n\n`;
 }
 
