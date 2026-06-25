@@ -6,9 +6,10 @@
 //   - automatically retrying once after refreshing the access token on 401
 //   - parsing the upstream SSE stream into an AsyncIterable of events
 
-import type { CodexAuth } from "./auth.ts";
+import type { AuthSnapshot, CodexAuth, GrokAuth } from "./auth.ts";
 
 const RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
+const GROK_RESPONSES_URL = "https://cli-chat-proxy.grok.com/v1/responses";
 
 // Match the codex CLI's identity headers so the backend treats us as a normal
 // codex-cli session. Origin/version are copied from the codex-rs source
@@ -28,17 +29,26 @@ export type UpstreamStream = {
   serverModel: string | null;
 };
 
+export type UpstreamProvider = "codex" | "grok";
+export type ProviderMode = UpstreamProvider | "auto";
+
 export class UpstreamClient {
-  constructor(private readonly auth: CodexAuth) {}
+  constructor(
+    private readonly mode: ProviderMode,
+    private readonly codexAuth: CodexAuth,
+    private readonly grokAuth: GrokAuth,
+  ) {}
 
   async stream(opts: UpstreamOptions): Promise<UpstreamStream> {
-    let snapshot = await this.auth.refreshIfStale();
-    let res = await this.dispatch(opts, snapshot.accessToken, snapshot.accountId);
+    const provider = this.resolveProvider(opts.body);
+    const auth = provider === "grok" ? this.grokAuth : this.codexAuth;
+    let snapshot = await auth.refreshIfStale();
+    let res = await this.dispatch(opts, provider, snapshot);
     if (res.status === 401) {
       // Drain so the connection can be reused.
       await res.body?.cancel().catch(() => {});
-      snapshot = await this.auth.forceRefresh();
-      res = await this.dispatch(opts, snapshot.accessToken, snapshot.accountId);
+      snapshot = await auth.forceRefresh();
+      res = await this.dispatch(opts, provider, snapshot);
     }
     if (!res.ok) {
       const detail = await safeReadText(res);
@@ -57,8 +67,8 @@ export class UpstreamClient {
 
   private async dispatch(
     opts: UpstreamOptions,
-    accessToken: string,
-    accountId: string,
+    provider: UpstreamProvider,
+    snapshot: AuthSnapshot,
   ): Promise<Response> {
     // Per cliproxyapi #2373: the Codex backend stitches a turn's reasoning
     // continuity to whichever value the client uses for `session_id` and the
@@ -78,21 +88,57 @@ export class UpstreamClient {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "text/event-stream",
-      authorization: `Bearer ${accessToken}`,
-      "chatgpt-account-id": accountId,
-      "openai-beta": "responses=experimental",
-      originator: ORIGINATOR,
-      "user-agent": `${ORIGINATOR}/${CODEX_USER_AGENT_VERSION} (codex-sub-cursor)`,
-      session_id: promptCacheKey,
-      "x-codex-installation-id": opts.sessionId,
+      authorization: `Bearer ${snapshot.accessToken}`,
+      ...this.providerHeaders(provider, snapshot, body, promptCacheKey, opts.sessionId),
     };
-    return fetch(RESPONSES_URL, {
+    const url = provider === "grok" ? GROK_RESPONSES_URL : RESPONSES_URL;
+    return fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify(opts.body),
       signal: opts.signal,
     });
   }
+
+  private providerHeaders(
+    provider: UpstreamProvider,
+    snapshot: AuthSnapshot,
+    body: Record<string, unknown> | null,
+    promptCacheKey: string,
+    sessionId: string,
+  ): Record<string, string> {
+    if (provider === "grok") {
+      const model = typeof body?.["model"] === "string" ? (body["model"] as string) : "grok-build";
+      return {
+        "X-XAI-Token-Auth": "xai-grok-cli",
+        "x-grok-model-override": model,
+        "x-grok-client-version": "0.2.64",
+        "x-grok-client-identifier": "grok-shell",
+        "user-agent": "grok-shell/0.2.64 (codex-cursor)",
+      };
+    }
+    return {
+      "chatgpt-account-id": snapshot.accountId,
+      "openai-beta": "responses=experimental",
+      originator: ORIGINATOR,
+      "user-agent": `${ORIGINATOR}/${CODEX_USER_AGENT_VERSION} (codex-sub-cursor)`,
+      session_id: promptCacheKey,
+      "x-codex-installation-id": sessionId,
+    };
+  }
+
+  private resolveProvider(body: unknown): UpstreamProvider {
+    if (this.mode !== "auto") return this.mode;
+    const requestBody =
+      typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+    return isGrokModel(requestBody["model"]) ? "grok" : "codex";
+  }
+}
+
+export function isGrokModel(model: unknown): boolean {
+  const raw = typeof model === "string" ? model.trim().toLowerCase() : "";
+  const base = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
+  return base.startsWith("grok-");
 }
 
 export class UpstreamError extends Error {

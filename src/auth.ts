@@ -35,6 +35,7 @@ export type AuthSnapshot = {
 };
 
 const DEFAULT_AUTH_PATH = join(homedir(), ".codex", "auth.json");
+const DEFAULT_GROK_AUTH_PATH = join(homedir(), ".grok", "auth.json");
 
 export class CodexAuth {
   private readonly path: string;
@@ -143,6 +144,172 @@ export class CodexAuth {
     this.mtimeMs = stat.mtimeMs;
     return parsed;
   }
+}
+
+export type GrokAuthEntry = {
+  key?: string;
+  auth_mode?: string;
+  create_time?: string;
+  user_id?: string;
+  email?: string;
+  refresh_token?: string;
+  expires_at?: string;
+  oidc_issuer?: string;
+  oidc_client_id?: string;
+  [key: string]: unknown;
+};
+
+export type GrokAuthFile = Record<string, GrokAuthEntry>;
+
+export class GrokAuth {
+  private readonly path: string;
+  private cached: GrokAuthFile | null = null;
+  private mtimeMs = 0;
+  private inflightRefresh: Promise<void> | null = null;
+
+  constructor(path: string = DEFAULT_GROK_AUTH_PATH) {
+    this.path = path;
+  }
+
+  async snapshot(): Promise<AuthSnapshot> {
+    const { entry } = await this.loadEntry();
+    return {
+      accessToken: entry.key ?? "",
+      accountId: "",
+      expiresAt: grokExpiryMs(entry),
+    };
+  }
+
+  async refreshIfStale(): Promise<AuthSnapshot> {
+    const snap = await this.snapshot();
+    if (snap.expiresAt > 0 && Date.now() < snap.expiresAt - REFRESH_SAFETY_WINDOW_MS) {
+      return snap;
+    }
+    await this.refresh();
+    return this.snapshot();
+  }
+
+  async forceRefresh(): Promise<AuthSnapshot> {
+    await this.refresh();
+    return this.snapshot();
+  }
+
+  private refresh(): Promise<void> {
+    if (this.inflightRefresh) return this.inflightRefresh;
+    this.inflightRefresh = this.refreshOnce().finally(() => {
+      this.inflightRefresh = null;
+    });
+    return this.inflightRefresh;
+  }
+
+  private async refreshOnce(): Promise<void> {
+    const auth = await this.load();
+    const { authKey, entry } = selectGrokEntry(auth, this.path);
+    if (!entry.refresh_token) {
+      throw new Error(`grok auth.json at ${this.path} has no refresh_token; run \`grok login\``);
+    }
+    const issuer = entry.oidc_issuer ?? grokIssuerFromKey(authKey);
+    const clientId = entry.oidc_client_id ?? grokClientIdFromKey(authKey);
+    if (!issuer || !clientId) {
+      throw new Error(
+        `grok auth.json at ${this.path} is missing OIDC issuer/client id; run \`grok login\``,
+      );
+    }
+
+    const tokenEndpoint = await grokTokenEndpoint(issuer);
+    const res = await fetch(tokenEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientId,
+        grant_type: "refresh_token",
+        refresh_token: entry.refresh_token,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`grok token refresh failed: ${res.status} ${body}`);
+    }
+    const data = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+
+    const updatedEntry: GrokAuthEntry = {
+      ...entry,
+      key: data.access_token ?? entry.key,
+      refresh_token: data.refresh_token ?? entry.refresh_token,
+      expires_at:
+        typeof data.expires_in === "number"
+          ? new Date(Date.now() + data.expires_in * 1000).toISOString()
+          : entry.expires_at,
+      oidc_issuer: issuer,
+      oidc_client_id: clientId,
+    };
+    const updated = { ...auth, [authKey]: updatedEntry };
+    await Bun.write(this.path, JSON.stringify(updated, null, 2));
+    this.cached = updated;
+    const stat = await Bun.file(this.path).stat();
+    this.mtimeMs = stat.mtimeMs;
+  }
+
+  private async loadEntry(): Promise<{ authKey: string; entry: GrokAuthEntry }> {
+    return selectGrokEntry(await this.load(), this.path);
+  }
+
+  private async load(): Promise<GrokAuthFile> {
+    const file = Bun.file(this.path);
+    const stat = await file.stat().catch(() => null);
+    if (!stat) {
+      throw new Error(`grok auth.json not found at ${this.path}; run \`grok login\` first`);
+    }
+    if (this.cached && stat.mtimeMs === this.mtimeMs) return this.cached;
+    const text = await file.text();
+    const parsed = JSON.parse(text) as GrokAuthFile;
+    selectGrokEntry(parsed, this.path);
+    this.cached = parsed;
+    this.mtimeMs = stat.mtimeMs;
+    return parsed;
+  }
+}
+
+function selectGrokEntry(auth: GrokAuthFile, path: string): { authKey: string; entry: GrokAuthEntry } {
+  const entries = Object.entries(auth).filter(([, entry]) => entry && typeof entry.key === "string");
+  const preferred =
+    entries.find(([key]) => key.startsWith("https://auth.x.ai")) ??
+    entries.find(([key]) => key.startsWith("https://accounts.x.ai")) ??
+    entries[0];
+  if (!preferred) {
+    throw new Error(`grok auth.json at ${path} has no session token; run \`grok login\``);
+  }
+  return { authKey: preferred[0], entry: preferred[1] };
+}
+
+function grokExpiryMs(entry: GrokAuthEntry): number {
+  if (typeof entry.expires_at === "string") {
+    const parsed = Date.parse(entry.expires_at);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (entry.key) return jwtExpiryMs(entry.key) ?? 0;
+  return 0;
+}
+
+function grokIssuerFromKey(key: string): string | null {
+  const marker = "::";
+  return key.includes(marker) ? key.slice(0, key.indexOf(marker)) : null;
+}
+
+function grokClientIdFromKey(key: string): string | null {
+  const marker = "::";
+  return key.includes(marker) ? key.slice(key.indexOf(marker) + marker.length) : null;
+}
+
+async function grokTokenEndpoint(issuer: string): Promise<string> {
+  const res = await fetch(`${issuer.replace(/\/$/, "")}/.well-known/openid-configuration`);
+  if (!res.ok) return `${issuer.replace(/\/$/, "")}/oauth2/token`;
+  const data = (await res.json()) as { token_endpoint?: string };
+  return data.token_endpoint ?? `${issuer.replace(/\/$/, "")}/oauth2/token`;
 }
 
 function toSnapshot(auth: AuthFile): AuthSnapshot {

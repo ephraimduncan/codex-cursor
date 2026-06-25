@@ -5,9 +5,16 @@
 // session inside Cursor consumes your Codex/ChatGPT subscription instead of a
 // metered OpenAI API key.
 
-import { CodexAuth } from "./auth.ts";
+import { CodexAuth, GrokAuth } from "./auth.ts";
 import { type LogLevel, RequestLogger, usageFromCompleted, type Usage } from "./log.ts";
-import { UpstreamClient, UpstreamError, type UpstreamStream } from "./upstream.ts";
+import {
+  isGrokModel,
+  type ProviderMode,
+  UpstreamClient,
+  UpstreamError,
+  type UpstreamProvider,
+  type UpstreamStream,
+} from "./upstream.ts";
 
 // Mirrors the Codex CLI's reasoning effort enum (codex-rs/protocol/openai_models.rs).
 // `xhigh` is a Codex-only level above OpenAI's public `high`.
@@ -26,6 +33,8 @@ export type ServerConfig = {
   defaultReasoningEffort: ReasoningEffort;
   // Optional override for the auth.json path; defaults to ~/.codex/auth.json.
   authPath?: string;
+  // Which subscription backend to use.
+  provider: ProviderMode;
   // How chatty per-request logging should be.
   logLevel: LogLevel;
 };
@@ -35,18 +44,24 @@ export type ServerConfig = {
 // Cursor surfaces these in the model picker; you can also type any other slug
 // the backend accepts at request time.
 const PUBLISHED_MODELS = [
-  "gpt-5.5",
-  "gpt-5.4",
-  "gpt-5.4-mini",
-  "gpt-5.3-codex",
-  "gpt-5.3-codex-spark",
-  "gpt-5.2",
-  "codex-auto-review",
+  { id: "gpt-5.5", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "gpt-5.4", contextLength: 1_000_000, compactThreshold: 800_000 },
+  { id: "gpt-5.4-mini", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "gpt-5.3-codex", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "gpt-5.3-codex-spark", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "gpt-5.2", contextLength: 272_000, compactThreshold: 200_000 },
+  { id: "codex-auto-review", contextLength: 272_000, compactThreshold: 200_000 },
+];
+
+const GROK_MODELS = [
+  { id: "grok-build", contextLength: 512_000, compactThreshold: 409_600 },
+  { id: "grok-composer-2.5-fast", contextLength: 200_000, compactThreshold: 180_000 },
 ];
 
 export function startServer(config: ServerConfig): ReturnType<typeof Bun.serve> {
-  const auth = new CodexAuth(config.authPath);
-  const upstream = new UpstreamClient(auth);
+  const codexAuth = new CodexAuth(config.provider === "grok" ? undefined : config.authPath);
+  const grokAuth = new GrokAuth(config.provider === "codex" ? undefined : config.authPath);
+  const upstream = new UpstreamClient(config.provider, codexAuth, grokAuth);
   const sessionId = crypto.randomUUID();
 
   const server = Bun.serve({
@@ -74,7 +89,7 @@ async function handle(req: Request, ctx: RequestCtx): Promise<Response> {
   }
   if (url.pathname === "/v1/models" && req.method === "GET") {
     if (!authorize(req, ctx.config)) return unauthorized();
-    return cors(handleListModels());
+    return cors(handleListModels(ctx.config.provider));
   }
   if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
     if (!authorize(req, ctx.config)) return unauthorized();
@@ -133,23 +148,35 @@ function unauthorized(): Response {
   );
 }
 
-function handleListModels(): Response {
+function handleListModels(provider: ProviderMode): Response {
   const created = Math.floor(Date.now() / 1000);
+  const models =
+    provider === "grok"
+      ? GROK_MODELS
+      : provider === "codex"
+        ? PUBLISHED_MODELS
+        : [...PUBLISHED_MODELS, ...GROK_MODELS];
   return Response.json({
     object: "list",
-    data: PUBLISHED_MODELS.map((id) => ({
-      id,
+    data: models.map((model) => ({
+      id: model.id,
       object: "model",
       created,
-      owned_by: "codex-cursor",
+      owned_by: model.id.startsWith("grok-") ? "grok-subscription" : "codex-cursor",
+      // Non-standard but widely used by model aggregators. Cursor may still
+      // use its own model metadata, but exposing this helps clients that read
+      // OpenRouter-style model descriptors.
+      context_length: model.contextLength,
+      max_context_window: model.contextLength,
+      codex_compact_threshold: model.compactThreshold,
     })),
   });
 }
 
 // `/v1/chat/completions` is what Cursor's "Custom OpenAI Base URL" override
-// targets. Cursor 1.0+ sends Responses-API-shaped bodies on that path
-// (`input`, `instructions`, `reasoning`, ...), so this handler is just a
-// thin wrapper that parses the body and routes it through the passthrough.
+// targets. Some Cursor paths send Responses-API-shaped bodies (`input`,
+// `instructions`, `reasoning`, ...); others send classic Chat Completions
+// bodies (`messages`, `tools`, ...). Normalize both onto Responses shape.
 async function handleChatCompletions(req: Request, ctx: RequestCtx): Promise<Response> {
   const rawBody = await req.text();
   let parsed: Record<string, unknown>;
@@ -168,7 +195,8 @@ async function handleChatCompletions(req: Request, ctx: RequestCtx): Promise<Res
     );
   }
 
-  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed["input"])) {
+  const normalized = normalizeChatCompletionsBody(parsed);
+  if (!normalized || !Array.isArray(normalized["input"])) {
     logIncomingBody("unsupported-shape", req, rawBody);
     const presentKeys =
       parsed && typeof parsed === "object" ? Object.keys(parsed).join(", ") : "(non-object)";
@@ -185,7 +213,165 @@ async function handleChatCompletions(req: Request, ctx: RequestCtx): Promise<Res
     );
   }
 
-  return handleResponsesPassthrough(req, ctx, parsed);
+  return handleResponsesPassthrough(req, ctx, normalized);
+}
+
+function normalizeChatCompletionsBody(
+  parsed: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (parsed && typeof parsed === "object" && Array.isArray(parsed["input"])) {
+    return parsed;
+  }
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed["messages"])) {
+    return null;
+  }
+
+  const out: Record<string, unknown> = { ...parsed };
+  delete out["messages"];
+  delete out["stream_options"];
+  delete out["user"];
+  out["input"] = chatMessagesToResponsesInput(parsed["messages"]);
+  if (Array.isArray(parsed["tools"])) {
+    out["tools"] = chatToolsToResponsesTools(parsed["tools"]);
+  }
+  return out;
+}
+
+function chatMessagesToResponsesInput(messages: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  if (!Array.isArray(messages)) return out;
+
+  for (const message of messages) {
+    const msg = message as Record<string, unknown>;
+    if (!msg || typeof msg !== "object") continue;
+    const role = typeof msg["role"] === "string" ? (msg["role"] as string) : "";
+    if (role === "tool") {
+      const callId = typeof msg["tool_call_id"] === "string" ? msg["tool_call_id"] : "";
+      out.push({
+        type: "function_call_output",
+        call_id: callId,
+        output: stringifyChatContent(msg["content"]),
+      });
+      continue;
+    }
+    if (role === "assistant" && Array.isArray(msg["tool_calls"])) {
+      for (const call of msg["tool_calls"] as unknown[]) {
+        const tc = call as Record<string, unknown>;
+        const fn = tc?.["function"] as Record<string, unknown> | undefined;
+        const name = typeof fn?.["name"] === "string" ? fn["name"] : "";
+        if (!name) continue;
+        out.push({
+          type: "function_call",
+          id: deriveResponseFunctionCallId(tc["id"]),
+          call_id:
+            typeof tc["id"] === "string"
+              ? tc["id"]
+              : deriveResponseCallId(name, fn?.["arguments"]),
+          name,
+          arguments: typeof fn?.["arguments"] === "string" ? fn["arguments"] : "{}",
+        });
+      }
+    }
+    if (!["system", "developer", "user", "assistant"].includes(role)) continue;
+    out.push({
+      type: "message",
+      role,
+      content: chatContentToResponsesContent(msg["content"], role),
+    });
+  }
+  return out;
+}
+
+function chatContentToResponsesContent(content: unknown, role: string): Record<string, unknown>[] {
+  const textType = role === "assistant" ? "output_text" : "input_text";
+  if (typeof content === "string") return content ? [{ type: textType, text: content }] : [];
+  if (!Array.isArray(content)) {
+    const text = stringifyChatContent(content);
+    return text ? [{ type: textType, text }] : [];
+  }
+
+  const out: Record<string, unknown>[] = [];
+  for (const part of content) {
+    if (typeof part === "string") {
+      if (part) out.push({ type: textType, text: part });
+      continue;
+    }
+    const p = part as Record<string, unknown>;
+    if (!p || typeof p !== "object") continue;
+    const type = typeof p["type"] === "string" ? p["type"] : "";
+    if (type === "text" || type === "input_text" || type === "output_text") {
+      const text = typeof p["text"] === "string" ? p["text"] : "";
+      if (text) out.push({ type: textType, text });
+      continue;
+    }
+    if (type === "image_url" || type === "input_image") {
+      const image = p["image_url"];
+      const url =
+        typeof image === "string"
+          ? image
+          : image && typeof image === "object" && typeof (image as Record<string, unknown>)["url"] === "string"
+            ? ((image as Record<string, unknown>)["url"] as string)
+            : "";
+      if (url) out.push({ type: "input_image", image_url: url });
+    }
+  }
+  return out;
+}
+
+function stringifyChatContent(content: unknown): string {
+  if (content == null) return "";
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        const p = part as Record<string, unknown>;
+        return typeof p?.["text"] === "string" ? p["text"] : "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return String(content);
+}
+
+function chatToolsToResponsesTools(tools: unknown[]): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const tool of tools) {
+    const item = tool as Record<string, unknown>;
+    if (!item || typeof item !== "object") continue;
+    if (item["type"] === "function") {
+      const fn = item["function"] as Record<string, unknown> | undefined;
+      const name = typeof fn?.["name"] === "string" ? fn["name"] : "";
+      if (!name) continue;
+      out.push({
+        type: "function",
+        name,
+        description: typeof fn?.["description"] === "string" ? fn["description"] : "",
+        strict: Boolean(fn?.["strict"]),
+        parameters:
+          fn?.["parameters"] && typeof fn["parameters"] === "object"
+            ? fn["parameters"]
+            : { type: "object", properties: {} },
+      });
+      continue;
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function deriveResponseFunctionCallId(rawId: unknown): string {
+  const id = typeof rawId === "string" ? rawId : "";
+  if (id.startsWith("fc_")) return id;
+  if (id.startsWith("call_")) return `fc_${id.slice("call_".length)}`;
+  return `fc_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+}
+
+function deriveResponseCallId(name: string, args: unknown): string {
+  const seed = `${name}:${typeof args === "string" ? args : ""}`;
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  return `call_${Math.abs(hash).toString(16)}`;
 }
 
 // Dumps an incoming request body that the proxy couldn't translate. Useful
@@ -278,7 +464,13 @@ const RESPONSES_ALLOWED_FIELDS = new Set([
   "prompt_cache_key",
   "text",
   "client_metadata",
+  "context_management",
 ]);
+
+const DEFAULT_CONTEXT_COMPACT_THRESHOLD = 200_000;
+const MODEL_COMPACT_THRESHOLDS = new Map(
+  [...PUBLISHED_MODELS, ...GROK_MODELS].map((model) => [model.id, model.compactThreshold] as const),
+);
 
 // Forwards a Responses-shaped request to the Codex backend, then translates
 // the upstream Responses SSE events into Chat Completions chunks for Cursor.
@@ -287,10 +479,12 @@ async function handleResponsesPassthrough(
   ctx: RequestCtx,
   rawParsed: Record<string, unknown>,
 ): Promise<Response> {
+  const provider = resolveRequestProvider(ctx.config.provider, rawParsed["model"]);
   const sanitized = sanitizeResponsesRequest(
     rawParsed,
     ctx.sessionId,
     ctx.config.defaultReasoningEffort,
+    provider,
   );
   const wantsStream = sanitized["stream"] === true;
 
@@ -369,6 +563,11 @@ async function handleResponsesPassthrough(
           if (abort.signal.aborted) break;
           const formatted = formatChatCompletionEvent(event, chatStreamState);
           if (formatted) controller.enqueue(encoder.encode(formatted));
+        }
+        if (capturedUsage) {
+          controller.enqueue(
+            encoder.encode(formatChatCompletionUsageChunk(chatStreamState, capturedUsage)),
+          );
         }
         controller.enqueue(encoder.encode("data: [DONE]\n\n"));
         logger.complete({
@@ -451,6 +650,7 @@ function sanitizeResponsesRequest(
   raw: Record<string, unknown>,
   sessionId: string,
   effort: ReasoningEffort,
+  provider: UpstreamProvider,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
@@ -471,38 +671,72 @@ function sanitizeResponsesRequest(
   if (typeof out["model"] === "string" && (out["model"] as string).endsWith("-extra")) {
     out["model"] = (out["model"] as string).slice(0, -"-extra".length);
   }
-  // The codex backend wants `store: false` for ChatGPT-auth flows; the
-  // backend will reject `store: true` with a workspace error.
-  out["store"] = false;
-  // Default to priority routing (the codex CLI's "fast" service tier maps to
-  // this) so Cursor benefits from the same queue the codex CLI does.
-  if (typeof out["service_tier"] !== "string") out["service_tier"] = "priority";
-  // The Codex Responses endpoint requires a prompt_cache_key for cache hits;
-  // mirror the codex CLI by using the per-process session id when Cursor
-  // doesn't supply one.
-  if (typeof out["prompt_cache_key"] !== "string") out["prompt_cache_key"] = sessionId;
-  // Honor whatever `reasoning.effort` the client sent (Cursor picks it
-  // intentionally per use case \u2014 chat vs Tab vs composer can want
-  // different efforts). Fall back to the configured default only when the
-  // client didn't supply one, so direct curl tests still get a sensible
-  // value.
-  const reasoning = { ...(out["reasoning"] as Record<string, unknown> | undefined) };
-  if (typeof reasoning["effort"] !== "string") reasoning["effort"] = effort;
-  out["reasoning"] = reasoning;
-  // Match the codex CLI / cliproxyapi: with `store: false` the backend only
-  // emits `encrypted_content` on reasoning items when the request opts in via
-  // `include`. Cursor preserves reasoning traces across turns (see
-  // https://cursor.com/blog/codex-model-harness#preserving-reasoning-traces),
-  // and a follow-up turn that ships those items without `encrypted_content`
-  // is rejected by the Codex backend \u2014 which manifests as tool-call
-  // turns (e.g. edits) failing while single-turn reads succeed.
-  const include = Array.isArray(out["include"]) ? [...(out["include"] as unknown[])] : [];
-  if (!include.includes("reasoning.encrypted_content")) include.push("reasoning.encrypted_content");
-  out["include"] = include;
+  if (provider === "codex") {
+    // The codex backend wants `store: false` for ChatGPT-auth flows; the
+    // backend will reject `store: true` with a workspace error.
+    out["store"] = false;
+    // Default to priority routing (the codex CLI's "fast" service tier maps to
+    // this) so Cursor benefits from the same queue the codex CLI does.
+    if (typeof out["service_tier"] !== "string") out["service_tier"] = "priority";
+    // The Codex Responses endpoint requires a prompt_cache_key for cache hits;
+    // mirror the codex CLI by using the per-process session id when Cursor
+    // doesn't supply one.
+    if (typeof out["prompt_cache_key"] !== "string") out["prompt_cache_key"] = sessionId;
+    // Honor whatever `reasoning.effort` the client sent (Cursor picks it
+    // intentionally per use case \u2014 chat vs Tab vs composer can want
+    // different efforts). Fall back to the configured default only when the
+    // client didn't supply one, so direct curl tests still get a sensible
+    // value.
+    const reasoning = { ...(out["reasoning"] as Record<string, unknown> | undefined) };
+    if (typeof reasoning["effort"] !== "string") reasoning["effort"] = effort;
+    out["reasoning"] = reasoning;
+    // Enable server-side Responses compaction for Codex-backed models. Cursor's
+    // custom-endpoint context meter can be approximate, so the proxy asks the
+    // backend to compact before model-specific limits instead of waiting for a
+    // hard context_length_exceeded failure.
+    const compactThreshold = defaultCompactThreshold(out);
+    if (compactThreshold !== null) {
+      out["context_management"] = [{ type: "compaction", compact_threshold: compactThreshold }];
+    }
+    // Match the codex CLI / cliproxyapi: with `store: false` the backend only
+    // emits `encrypted_content` on reasoning items when the request opts in via
+    // `include`. Cursor preserves reasoning traces across turns (see
+    // https://cursor.com/blog/codex-model-harness#preserving-reasoning-traces),
+    // and a follow-up turn that ships those items without `encrypted_content`
+    // is rejected by the Codex backend \u2014 which manifests as tool-call
+    // turns (e.g. edits) failing while single-turn reads succeed.
+    const include = Array.isArray(out["include"]) ? [...(out["include"] as unknown[])] : [];
+    if (!include.includes("reasoning.encrypted_content")) {
+      include.push("reasoning.encrypted_content");
+    }
+    out["include"] = include;
+  } else {
+    delete out["reasoning"];
+    delete out["service_tier"];
+    delete out["context_management"];
+    if (typeof out["prompt_cache_key"] !== "string") out["prompt_cache_key"] = sessionId;
+    const include = Array.isArray(out["include"]) ? [...(out["include"] as unknown[])] : [];
+    if (!include.includes("reasoning.encrypted_content")) {
+      include.push("reasoning.encrypted_content");
+    }
+    out["include"] = include;
+  }
   // Codex CLI / cliproxyapi default: let the model emit multiple tool calls
   // per turn unless the client explicitly opts out.
   if (typeof out["parallel_tool_calls"] !== "boolean") out["parallel_tool_calls"] = true;
   return out;
+}
+
+function resolveRequestProvider(mode: ProviderMode, model: unknown): UpstreamProvider {
+  if (mode !== "auto") return mode;
+  return isGrokModel(model) ? "grok" : "codex";
+}
+
+function defaultCompactThreshold(out: Record<string, unknown>): number | null {
+  if (Array.isArray(out["context_management"])) return null;
+  const model = typeof out["model"] === "string" ? out["model"] : "";
+  if (!model) return null;
+  return MODEL_COMPACT_THRESHOLDS.get(model) ?? DEFAULT_CONTEXT_COMPACT_THRESHOLD;
 }
 
 // Splits Responses-API `input` items into a leading system prompt
@@ -725,6 +959,24 @@ function formatChatCompletionChunk(
         finish_reason: finishReason,
       },
     ],
+  })}\n\n`;
+}
+
+function formatChatCompletionUsageChunk(state: ChatCompletionStreamState, usage: Usage): string {
+  return `data: ${JSON.stringify({
+    id: state.id,
+    object: "chat.completion.chunk",
+    created: state.created,
+    model: state.model,
+    choices: [],
+    usage: {
+      prompt_tokens: usage.inputTokens,
+      completion_tokens: usage.outputTokens,
+      total_tokens: usage.totalTokens,
+      completion_tokens_details: {
+        reasoning_tokens: usage.reasoningTokens,
+      },
+    },
   })}\n\n`;
 }
 
