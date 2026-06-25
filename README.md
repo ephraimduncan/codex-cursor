@@ -1,8 +1,8 @@
 # codex-cursor
 
 Local OpenAI-compatible HTTP proxy that lets Cursor (or anything else that
-speaks the OpenAI Chat Completions API) consume your **ChatGPT/Codex
-subscription** instead of a metered OpenAI API key.
+speaks the OpenAI Chat Completions API) consume your **ChatGPT/Codex or Grok
+subscription** instead of a metered API key.
 
 It reuses the access tokens that the `codex` CLI stores in
 `~/.codex/auth.json` and translates Cursor's `/v1/chat/completions` traffic
@@ -14,14 +14,19 @@ to the ChatGPT backend's Responses API.
 ## Prerequisites
 
 1. [`bun`](https://bun.sh) installed.
-2. The `codex` CLI installed and signed in (`codex login`), so
+2. For Codex: the `codex` CLI installed and signed in (`codex login`), so
    `~/.codex/auth.json` exists.
+3. For Grok: the `grok` CLI installed and signed in (`grok login`), so
+   `~/.grok/auth.json` exists.
 
 ## Run it
 
 ```bash
 # one-shot, no install:
 bunx codex-cursor --api-key "$(openssl rand -hex 16)"
+
+# default: route gpt/codex models to Codex and grok-* models to Grok
+bunx codex-cursor --provider auto --api-key "$(openssl rand -hex 16)"
 
 # or from a clone:
 bun install
@@ -36,6 +41,7 @@ Flags / env vars:
 | `--port <n>`             | `CODEX_SUB_PORT`              | `4141`                |
 | `--api-key <secret>`     | `CODEX_SUB_API_KEY`           | _no auth required_    |
 | `--auth-path <path>`     | `CODEX_SUB_AUTH_PATH`         | `~/.codex/auth.json`  |
+| `--provider <name>`      | `CODEX_SUB_PROVIDER`          | `auto` (`auto`, `codex`, `grok`) |
 | `--reasoning-effort lvl` | `CODEX_SUB_REASONING_EFFORT`  | `xhigh` (`minimal`, `low`, `medium`, `high`, `xhigh`) |
 | `--quiet` / `--verbose` / `--log-level lvl` | `CODEX_SUB_LOG_LEVEL` | `info` (`quiet`, `info`, `verbose`) |
 
@@ -69,9 +75,11 @@ cloudflared tunnel --url http://127.0.0.1:4141
    - **Base URL:** `https://<your-tunnel>.trycloudflare.com/v1`
    - **API Key:** the hex string you passed to `--api-key`.
 3. Click **Verify**.
-4. In the model picker, add a custom model. Working slugs:
+4. In the model picker, add a custom model. In `auto` mode, both families work through the same URL.
+   Codex slugs:
    `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.3-codex`, `gpt-5.3-codex-spark`.
-   The exact list is returned by `GET /v1/models`.
+   Grok slugs: `grok-build`, `grok-composer-2.5-fast`. The exact list for the
+   selected provider is returned by `GET /v1/models`.
 
 ## Caveats
 

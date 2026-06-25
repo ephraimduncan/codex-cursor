@@ -3,8 +3,10 @@
 
 import { startServer, type ReasoningEffort, type ServerConfig } from "./server.ts";
 import type { LogLevel } from "./log.ts";
+import type { ProviderMode } from "./upstream.ts";
 
 const REASONING_EFFORTS: ReasoningEffort[] = ["minimal", "low", "medium", "high", "xhigh"];
+const PROVIDERS: ProviderMode[] = ["auto", "codex", "grok"];
 
 function parseArgs(argv: string[]): ServerConfig {
   const env = process.env;
@@ -12,6 +14,7 @@ function parseArgs(argv: string[]): ServerConfig {
   let host = env["CODEX_SUB_HOST"] ?? "127.0.0.1";
   let apiKey = env["CODEX_SUB_API_KEY"];
   let authPath = env["CODEX_SUB_AUTH_PATH"];
+  let provider: ProviderMode = parseProvider(env["CODEX_SUB_PROVIDER"], "auto");
   let defaultReasoningEffort: ReasoningEffort = parseEffort(
     env["CODEX_SUB_REASONING_EFFORT"],
     "xhigh",
@@ -39,6 +42,9 @@ function parseArgs(argv: string[]): ServerConfig {
       case "--auth-path":
         authPath = argv[++i];
         break;
+      case "--provider":
+        provider = parseProvider(argv[++i], provider);
+        break;
       case "--reasoning-effort":
         defaultReasoningEffort = parseEffort(argv[++i], defaultReasoningEffort);
         break;
@@ -59,7 +65,7 @@ function parseArgs(argv: string[]): ServerConfig {
     }
   }
 
-  return { host, port, apiKey, authPath, defaultReasoningEffort, logLevel };
+  return { host, port, apiKey, authPath, provider, defaultReasoningEffort, logLevel };
 }
 
 function parseIntOr(value: string | undefined, fallback: number): number {
@@ -76,6 +82,15 @@ function parseEffort(value: string | undefined, fallback: ReasoningEffort): Reas
   console.error(
     `invalid reasoning effort '${value}'; must be one of ${REASONING_EFFORTS.join(", ")}`,
   );
+  process.exit(2);
+}
+
+function parseProvider(value: string | undefined, fallback: ProviderMode): ProviderMode {
+  if (!value) return fallback;
+  if ((PROVIDERS as string[]).includes(value)) {
+    return value as ProviderMode;
+  }
+  console.error(`invalid provider '${value}'; must be one of ${PROVIDERS.join(", ")}`);
   process.exit(2);
 }
 
@@ -102,6 +117,7 @@ Flags:
   --port <n>                Port (default: 4141, env CODEX_SUB_PORT)
   --api-key <secret>        Require this bearer token from clients (env CODEX_SUB_API_KEY)
   --auth-path <path>        Path to codex auth.json (default: ~/.codex/auth.json)
+  --provider <name>         auto|codex|grok (default: auto, env CODEX_SUB_PROVIDER)
   --reasoning-effort <lvl>  minimal|low|medium|high|xhigh (default: xhigh)
   --quiet                   Suppress per-request logs (env CODEX_SUB_LOG_LEVEL=quiet)
   --verbose                 Log a preview of each request's last user message
@@ -112,7 +128,7 @@ Cursor setup:
   Settings → Models → "OpenAI API Key" panel
     Override API Key:    <whatever you like, or the value of --api-key>
     Override Base URL:   http://127.0.0.1:<port>/v1
-  Then add a custom model name like "gpt-5-codex" or "gpt-5.5".
+  Then add a custom model name like "gpt-5.5" (codex) or "grok-build" (grok).
 `);
 }
 
@@ -122,6 +138,7 @@ console.log(
   `codex-cursor listening on http://${config.host}:${server.port}\n` +
     `  base URL for Cursor: http://${config.host}:${server.port}/v1\n` +
     `  auth required:       ${config.apiKey ? "yes" : "no"}\n` +
+    `  provider:            ${config.provider}\n` +
     `  reasoning effort:    ${config.defaultReasoningEffort} (used when client omits it; client choice wins otherwise)\n` +
     `  log level:           ${config.logLevel}\n` +
     `  cursor needs a public URL \u2014 expose this with:\n` +
