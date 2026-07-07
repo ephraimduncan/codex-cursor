@@ -6,6 +6,7 @@
 // metered OpenAI API key.
 
 import { CodexAuth } from "./auth.ts";
+import { convertChatCompletionsBody } from "./convert.ts";
 import { type LogLevel, RequestLogger, usageFromCompleted, type Usage } from "./log.ts";
 import { UpstreamClient, UpstreamError, type UpstreamStream } from "./upstream.ts";
 
@@ -147,9 +148,9 @@ function handleListModels(): Response {
 }
 
 // `/v1/chat/completions` is what Cursor's "Custom OpenAI Base URL" override
-// targets. Cursor 1.0+ sends Responses-API-shaped bodies on that path
-// (`input`, `instructions`, `reasoning`, ...), so this handler is just a
-// thin wrapper that parses the body and routes it through the passthrough.
+// targets. Newer Cursor builds send Responses-API-shaped bodies (`input`,
+// `instructions`, `reasoning`, ...); older builds send Chat Completions
+// (`messages`, nested tool definitions). Both are accepted.
 async function handleChatCompletions(req: Request, ctx: RequestCtx): Promise<Response> {
   const rawBody = await req.text();
   let parsed: Record<string, unknown>;
@@ -168,6 +169,15 @@ async function handleChatCompletions(req: Request, ctx: RequestCtx): Promise<Res
     );
   }
 
+  const hadMessages =
+    parsed &&
+    typeof parsed === "object" &&
+    Array.isArray(parsed["messages"]) &&
+    !Array.isArray(parsed["input"]);
+  if (hadMessages) {
+    convertChatCompletionsBody(parsed);
+  }
+
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed["input"])) {
     logIncomingBody("unsupported-shape", req, rawBody);
     const presentKeys =
@@ -176,8 +186,8 @@ async function handleChatCompletions(req: Request, ctx: RequestCtx): Promise<Res
       {
         error: {
           message:
-            `this proxy only accepts OpenAI Responses-API bodies (with an "input" array). ` +
-            `Got keys: [${presentKeys}]. See README "How it works" for the request shape.`,
+            `unsupported request body: need an "input" array (Responses API) or ` +
+            `"messages" array (Chat Completions). Got keys: [${presentKeys}].`,
           type: "invalid_request_error",
         },
       },

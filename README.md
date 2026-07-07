@@ -76,6 +76,11 @@ cloudflared tunnel --url http://127.0.0.1:4141
 ## Caveats
 
 - The proxy issues stateless single-turn calls; Cursor's full history is sent
-  every time.
+  every time. Long agent sessions can consume a lot of input tokens; the
+  per-request log line shows `cached=N` when the Codex backend reuses cached
+  context (keyed by Cursor's `user` id when present).
+- Some Cursor builds send **Chat Completions** bodies (`messages`, nested
+  `tools[].function`) instead of **Responses API** bodies (`input`). The proxy
+  translates both automatically.
 - If `codex logout` invalidates your refresh token, the proxy fails with
   `refresh_token_expired` until you `codex login` again.
