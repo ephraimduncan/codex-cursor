@@ -30,6 +30,7 @@ export type Usage = {
   outputTokens: number;
   reasoningTokens: number;
   totalTokens: number;
+  cachedTokens: number;
 };
 
 export type LogContext = {
@@ -113,20 +114,26 @@ export function usageFromCompleted(
   const output = numberOr(u["output_tokens"], 0);
   const details = u["output_tokens_details"] as Record<string, unknown> | undefined;
   const reasoning = numberOr(details?.["reasoning_tokens"], 0);
+  const inputDetails = u["input_tokens_details"] as Record<string, unknown> | undefined;
+  const cached = numberOr(inputDetails?.["cached_tokens"], 0);
   return {
     inputTokens: input,
     outputTokens: output,
     reasoningTokens: reasoning,
     totalTokens: numberOr(u["total_tokens"], input + output),
+    cachedTokens: cached,
   };
 }
 
 function formatUsage(u: Usage): string {
   const reasoning = u.reasoningTokens > 0 ? `${C.dim}(r${u.reasoningTokens})${C.reset}` : "";
+  const cached =
+    u.cachedTokens > 0 ? ` ${C.dim}cached=${C.reset}${u.cachedTokens}` : "";
   return (
     `${C.dim}in=${C.reset}${u.inputTokens} ` +
-    `${C.dim}out=${C.reset}${u.outputTokens}${reasoning ? " " + reasoning : ""} ` +
-    `${C.dim}tot=${C.reset}${u.totalTokens}`
+    `${C.dim}out=${C.reset}${u.outputTokens}${reasoning ? " " + reasoning : ""}` +
+    cached +
+    ` ${C.dim}tot=${C.reset}${u.totalTokens}`
   );
 }
 
